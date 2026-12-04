@@ -1,5 +1,9 @@
 # dsh-lazy-tools
 
+[![npm version](https://img.shields.io/npm/v/@ymolic/dsh-lazy-tools?style=flat-square)](https://www.npmjs.com/package/@ymolic/dsh-lazy-tools)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-%E7%A4%BE%E5%8C%BA%E8%AE%A4%E5%8F%AF-000000?style=flat-square)](https://linux.do)
+
 [English](README.md) | 简体中文
 
 **零侵入免改源码**的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 会话级工具按需暴露插件，自带**插件详情页可视化工具勾选面板**。保留大型 MCP 服务与运维插件的安装状态，不再把数百个工具 schema 塞进每一次模型请求。
@@ -82,6 +86,11 @@ npm run check
 npm test
 npm run pack:check
 ```
+
+## 致谢与友链
+
+- 感谢 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 提供开放、可扩展的 Agent 工程架构
+- 感谢 [LINUX DO](https://linux.do) 社区提供真诚、友善、专业的技术交流平台
 
 ## 许可证
 

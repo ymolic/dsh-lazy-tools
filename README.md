@@ -1,5 +1,9 @@
 # dsh-lazy-tools
 
+[![npm version](https://img.shields.io/npm/v/@ymolic/dsh-lazy-tools?style=flat-square)](https://www.npmjs.com/package/@ymolic/dsh-lazy-tools)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community-000000?style=flat-square)](https://linux.do)
+
 English | [简体中文](README.zh-CN.md)
 
 Zero-patch, session-scoped on-demand exposure of installed [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) tools—with a built-in **Plugin Detail Page visual tool picker**. Keep large MCP servers and operational plugins installed without sending hundreds of tool schemas on every model request.
@@ -82,6 +86,11 @@ npm run check
 npm test
 npm run pack:check
 ```
+
+## Acknowledgements
+
+- [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) for its extensible plugin architecture
+- [LINUX DO](https://linux.do) community for an open, friendly technical exchange space
 
 ## License
 
