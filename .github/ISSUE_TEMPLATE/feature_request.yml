@@ -1,0 +1,18 @@
+name: Feature request / 功能建议
+description: Propose a focused improvement with a concrete workflow need.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or scenario / 使用场景与问题
+      description: Which workflow or tool-exposure pattern is poorly served right now?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior / 期望方案
+      description: Describe the desired behavior while preserving native tool execution and zero-bypass invariants.
+    validations:
+      required: true

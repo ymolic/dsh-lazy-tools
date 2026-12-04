@@ -1,0 +1,89 @@
+{
+  "name": "@ymolic/dsh-lazy-tools",
+  "version": "0.2.1",
+  "description": "Zero-patch, session-scoped on-demand tool exposure for DeepSeek Harness with visual tool picker",
+  "author": {
+    "name": "ymolic",
+    "url": "https://github.com/ymolic"
+  },
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ymolic/dsh-lazy-tools.git"
+  },
+  "homepage": "https://github.com/ymolic/dsh-lazy-tools#readme",
+  "bugs": {
+    "url": "https://github.com/ymolic/dsh-lazy-tools/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "mcp",
+    "tools",
+    "lazy-loading",
+    "context-window",
+    "token-saving"
+  ],
+  "type": "module",
+  "main": "src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "lib",
+    "locale",
+    "examples",
+    "scripts/session-metrics.mjs",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "build:client": "node scripts/build-client.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check src/index.mjs && node --check src/polyfill.mjs && node --check src/discovery.mjs && node --check src/bridge.mjs && node --check src/catalog.mjs && node --check src/state.mjs && node --check scripts/build-client.mjs && node --check scripts/link-harness.mjs && node --check scripts/session-metrics.mjs",
+    "pack:check": "npm pack --dry-run",
+    "link:harness": "node scripts/link-harness.mjs"
+  },
+  "engines": {
+    "node": ">=24.0.0",
+    "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+  },
+  "dependencies": {
+    "zod": "^4.0.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.0",
+    "@deepseek-ai/dsh-scope": ">=0.2.0-rc.1",
+    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.1",
+    "@deepseek-ai/dsh-session": ">=0.2.0-rc.1",
+    "@deepseek-ai/dsh-session-projection": ">=0.2.0-rc.1",
+    "@deepseek-ai/dsh-system-prompt": ">=0.2.0-rc.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

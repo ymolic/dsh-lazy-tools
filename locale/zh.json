@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "dsh-lazy-tools",
+    "description": "免改源码的会话级工具按需暴露插件：默认空勾选，支持在插件详情页可视化勾选现有工具与 MCP 服务，大幅降低每轮 Schema Token 消耗。",
+    "detail": "README.zh-CN.md"
+  }
+}

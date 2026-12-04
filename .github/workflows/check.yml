@@ -1,0 +1,86 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install official unpatched DSH runtime peers
+        run: |
+          mkdir -p "$RUNNER_TEMP/deps"
+          npm init -y --prefix "$RUNNER_TEMP/deps" >/dev/null
+          npm install --prefix "$RUNNER_TEMP/deps" --no-audit --no-fund \
+            "@deepseek-ai/cordis-plugin-loader@1.1.0" \
+            "@deepseek-ai/cordis-plugin-include@1.1.0" \
+            "@deepseek-ai/dsh-tools@0.2.2-rc.5" \
+            "@deepseek-ai/dsh-session@0.2.2-rc.5" \
+            "@deepseek-ai/dsh-session-projection@0.2.2-rc.5" \
+            "@deepseek-ai/dsh-system-prompt@0.2.2-rc.5" \
+            "@deepseek-ai/dsh-tool-executor-native@0.2.2-rc.5" \
+            "@deepseek-ai/dsh-scope@0.2.2-rc.5" \
+            "@deepseek-ai/dsh-llm@0.2.2-rc.5" \
+            "zod@^4.0.0" \
+            "esbuild@^0.25.0"
+          ln -s "$RUNNER_TEMP/deps/node_modules" "$GITHUB_WORKSPACE/node_modules"
+
+      - name: Rebuild client UI bundle & syntax check
+        run: |
+          npm run build:client
+          git diff --exit-code -- lib/client.js
+          npm run check
+
+      - name: Verify tarball file list
+        run: |
+          PACK_JSON="$(npm pack --dry-run --json)"
+          PACK_JSON="$PACK_JSON" node -e '
+            const [pkg] = JSON.parse(process.env.PACK_JSON);
+            const paths = new Set(pkg.files.map(f => f.path));
+            for (const required of [
+              "package.json",
+              "cordis.patch.yml",
+              "lib/client.js",
+              "locale/zh.json",
+              "locale/en.json",
+              "src/index.mjs",
+              "src/polyfill.mjs",
+              "src/discovery.mjs",
+              "src/bridge.mjs",
+              "src/catalog.mjs",
+              "src/state.mjs",
+              "examples/capabilities.json",
+              "scripts/session-metrics.mjs",
+              "README.md",
+              "README.zh-CN.md",
+              "LICENSE",
+            ]) {
+              if (!paths.has(required)) throw new Error(`Missing required packed file: ${required}`);
+            }
+            for (const p of paths) {
+              if (p.startsWith("test/") || p.startsWith(".github/")) {
+                throw new Error(`Unexpected file leaked into tarball: ${p}`);
+              }
+            }
+            console.log(`Verified ${paths.size} packed files.`);
+          '
+
+      - name: Run full test suite on official unpatched DSH packages
+        run: npm test

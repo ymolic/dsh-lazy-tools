@@ -1,0 +1,8 @@
+# @ymolic/dsh-lazy-tools bundle patch.
+#
+# Default selection is empty (0 tools intercepted until selected on the Plugin
+# Detail Page). Switching this bundle or row off in Plugins immediately restores
+# normal Resident exposure across new steps and sessions.
+- insert:
+    - id: dsh-lazy-tools
+      name: '@ymolic/dsh-lazy-tools'
