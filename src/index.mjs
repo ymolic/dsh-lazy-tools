@@ -7,6 +7,7 @@ import { registerState, stateFor, commitState } from './state.mjs'
 import { installToolsRuntime } from './polyfill.mjs'
 import {
   RESERVED_TOOLS,
+  TEST_IO,
   categorizeTools,
   compileUiSelection,
   estimateDefinitionChars,
@@ -32,6 +33,26 @@ function renderCatalogSection(config) {
     + config.groups.map(group => `${group.id}: ${group.description}`).join('\n')
 }
 
+function freezeConfig(config) {
+  for (const group of config.groups) {
+    Object.freeze(group.names)
+    Object.freeze(group.prefixes)
+    Object.freeze(group.initialTools)
+    Object.freeze(group.promptSections)
+    Object.freeze(group)
+  }
+  Object.freeze(config.groups)
+  return Object.freeze(config)
+}
+
+function createConfigSnapshot(config) {
+  const frozen = freezeConfig(config)
+  return Object.freeze({
+    config: frozen,
+    hash: fingerprint(frozen),
+  })
+}
+
 export async function apply(ctx, input = {}) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
     throw new Error('Capability settings must be an object')
@@ -54,9 +75,39 @@ export async function apply(ctx, input = {}) {
     || (Array.isArray(input.groups) && input.groups.length > 0)
     || Object.keys(input).some(key => !['dshHome', 'selectionFile', 'catalogCacheFile'].includes(key))
 
+  const testIo = input[TEST_IO]
+  const fsOps = testIo?.fsOps
+  const flushDelayMs = typeof testIo?.flushDelayMs === 'number' ? testIo.flushDelayMs : 400
+
   const catalogMap = new Map()
   let closing = false
   let cacheWriteTimer = null
+  const pendingWrites = new Set()
+  const pendingDisposals = new Set()
+  const writeOptions = () => ({
+    shouldCommit: () => !closing,
+    ...(fsOps ? { fsOps } : {}),
+  })
+  const trackInSet = (set, promise) => {
+    const tracked = Promise.resolve(promise)
+    set.add(tracked)
+    tracked.finally(() => {
+      set.delete(tracked)
+    }).catch(() => {})
+    return tracked
+  }
+  const drainSet = async (set) => {
+    while (set.size > 0) {
+      await Promise.allSettled([...set])
+    }
+  }
+  const trackWrite = promise => trackInSet(pendingWrites, promise)
+  const trackDisposal = fn => trackInSet(pendingDisposals, (async () => fn())())
+  const drainPendingWrites = () => drainSet(pendingWrites)
+  const drainPendingDisposals = () => drainSet(pendingDisposals)
+  const flushCatalogToDisk = () => trackWrite(
+    writeCatalogCache(catalogCacheFile, catalogMap, writeOptions()),
+  )
   const clearFlushTimer = () => {
     if (cacheWriteTimer !== null) {
       clearTimeout(cacheWriteTimer)
@@ -69,8 +120,8 @@ export async function apply(ctx, input = {}) {
     cacheWriteTimer = setTimeout(() => {
       cacheWriteTimer = null
       if (closing) return
-      writeCatalogCache(catalogCacheFile, catalogMap).catch(() => {})
-    }, 400)
+      flushCatalogToDisk().catch(() => {})
+    }, flushDelayMs)
     cacheWriteTimer.unref?.()
   }
 
@@ -96,7 +147,7 @@ export async function apply(ctx, input = {}) {
   let runtime = installToolsRuntime(ctx, def => recordTool(def, true))
   const { rootTools } = runtime
 
-  let handle = null
+  let disposeState = null
   let disposeFilter = null
   let disposeSection = null
   let disposeAssemble = null
@@ -120,8 +171,8 @@ export async function apply(ctx, input = {}) {
     disposeAssemble = null
     const releaseSection = disposeSection
     disposeSection = null
-    const releaseState = handle
-    handle = null
+    const releaseState = disposeState
+    disposeState = null
     const releaseRuntime = runtime
     runtime = null
 
@@ -129,11 +180,13 @@ export async function apply(ctx, input = {}) {
       const errors = []
       for (const fn of [
         releaseBridge,
+        drainPendingWrites,
         releaseCapabilities,
         releaseFilter,
+        drainPendingDisposals,
         releaseAssemble,
         releaseSection,
-        releaseState ? () => releaseState.dispose() : null,
+        releaseState,
       ]) {
         if (typeof fn !== 'function') continue
         try {
@@ -142,6 +195,8 @@ export async function apply(ctx, input = {}) {
           errors.push(error)
         }
       }
+      await drainPendingDisposals()
+      await drainPendingWrites()
       if (releaseRuntime !== null) {
         try {
           releaseRuntime.dispose()
@@ -159,12 +214,12 @@ export async function apply(ctx, input = {}) {
     ctx.effect(() => () => teardownPlugin(), 'dsh-lazy-tools: lifecycle')
 
     let uiSelection = null
-    let activeConfig
+    let initialConfig
     if (isStaticMode) {
       const rawConfig = input.configFile !== undefined
         ? JSON.parse(await readFile(resolve(input.configFile), 'utf8'))
         : input
-      activeConfig = configSchema.parse(rawConfig)
+      initialConfig = configSchema.parse(rawConfig)
     } else {
       for (const cached of await readCatalogCache(catalogCacheFile)) recordTool(cached, false)
       if (catalogMap.size === 0) {
@@ -174,55 +229,71 @@ export async function apply(ctx, input = {}) {
         if (catalogMap.size > 0) scheduleCatalogFlush()
       }
       uiSelection = await readUiSelection(selectionFile)
-      activeConfig = compileUiSelection(uiSelection, catalogMap)
+      initialConfig = compileUiSelection(uiSelection, catalogMap)
     }
 
     if (closing) return
 
-    let activeHash = fingerprint(activeConfig)
-    handle = await registerState(ctx)
+    let activeSnapshot = createConfigSnapshot(initialConfig)
+    // Retain `stateHandle` permanently in closure scope: ProjectionHandle.stateOf() remains
+    // valid after dispose(), preventing late in-flight filter.when() calls from dereferencing null.
+    const stateHandle = await registerState(ctx)
+    disposeState = () => stateHandle.dispose()
     if (closing) return
-    const state = session => stateFor(handle, session, activeHash, activeConfig.inheritOnFork)
     const inventory = agent => rootTools.definitions(agent)
 
-    const mountActiveFilter = async () => {
-      if (disposeFilter !== null) {
-        const prev = disposeFilter
-        disposeFilter = null
-        await prev()
-      }
+    // Gapless filter replacement: install the new immutable-snapshot filter BEFORE releasing
+    // the previous filter so concurrent executable()/resolve() calls never observe an unfiltered window.
+    const mountActiveFilter = async (snapshot) => {
       if (closing) return
-      disposeFilter = ctx.tools.activationFilter({
-        matches: tool => managed(activeConfig.groups, tool.name),
-        when: ({ agent }, tool) => state(agent.session).enabled.includes(tool.name),
+      const { config: filterConfig, hash: filterHash } = snapshot
+      const nextDispose = ctx.tools.activationFilter({
+        matches: tool => managed(filterConfig.groups, tool.name),
+        when: ({ agent }, tool) =>
+          stateFor(stateHandle, agent.session, filterHash, filterConfig.inheritOnFork).enabled.includes(tool.name),
       })
+      const prevDispose = disposeFilter
+      disposeFilter = nextDispose
+      activeSnapshot = snapshot
+      if (closing) {
+        if (disposeFilter === nextDispose) disposeFilter = null
+        await Promise.allSettled([
+          trackDisposal(nextDispose),
+          ...(prevDispose !== null ? [trackDisposal(prevDispose)] : []),
+        ])
+        return
+      }
+      if (prevDispose !== null) {
+        await trackDisposal(prevDispose)
+      }
     }
-    await mountActiveFilter()
+    await mountActiveFilter(activeSnapshot)
 
     disposeSection = ctx.systemPrompt.section({
       name: 'dsh-lazy-tools:catalog',
       order: ctx.systemPrompt.getSectionOrder('MCP_SERVERS'),
       interpolate: false,
-      text: () => closing ? '' : renderCatalogSection(activeConfig),
+      text: () => closing ? '' : renderCatalogSection(activeSnapshot.config),
     })
 
     disposeAssemble = ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
       const result = await next()
-      if (closing || activeConfig.groups.length === 0) {
+      const { config } = activeSnapshot
+      if (closing || config.groups.length === 0) {
         return {
           ...result,
-          sections: result.sections.filter(s => !(s.name === 'dsh-lazy-tools:catalog' && s.text === '')),
+          sections: result.sections.filter(s => s.name !== 'dsh-lazy-tools:catalog'),
         }
       }
       const admitted = context.toolSet === undefined ? [] : rootTools.definitions(context.scope, context.toolSet)
       const names = new Set(admitted.map(tool => tool.name))
-      const sectionNames = new Set(activeConfig.groups.flatMap(group => group.promptSections))
-      const hidden = new Set([...sectionNames].filter(sectionName => !activeConfig.groups.some(group =>
+      const sectionNames = new Set(config.groups.flatMap(group => group.promptSections))
+      const hidden = new Set([...sectionNames].filter(sectionName => !config.groups.some(group =>
         group.promptSections.includes(sectionName) && [...names].some(name => matches(group, name)))))
       const sections = result.sections.filter(section =>
         !hidden.has(section.name) && !(section.name === 'dsh-lazy-tools:catalog' && section.text === ''),
       )
-      for (const group of activeConfig.groups) {
+      for (const group of config.groups) {
         if (group.instructions && [...names].some(name => matches(group, name))) {
           sections.push({ name: `dsh-lazy-tools:instructions:${group.id}`, text: group.instructions, interpolate: false })
         }
@@ -230,8 +301,8 @@ export async function apply(ctx, input = {}) {
       return { ...result, sections }
     })
 
-    function bounded(value) {
-      if (Buffer.byteLength(JSON.stringify(value), 'utf8') > activeConfig.maxResultBytes) {
+    function bounded(value, maxResultBytes) {
+      if (Buffer.byteLength(JSON.stringify(value), 'utf8') > maxResultBytes) {
         throw new Error('Capability result exceeds maxResultBytes; narrow the search or increase the configured limit.')
       }
       return value
@@ -256,9 +327,9 @@ export async function apply(ctx, input = {}) {
         const definitions = inventory(exec.agent)
         for (const def of definitions) recordTool(def, true)
 
-        const config = activeConfig
+        const { config, hash } = activeSnapshot
         const owner = exec.agent
-        const current = state(owner.session)
+        const current = stateFor(stateHandle, owner.session, hash, config.inheritOnFork)
         const byName = new Map(definitions.map(tool => [tool.name, tool]))
         const selectedGroups = args.groups ?? []
         const selectedTools = args.tools ?? []
@@ -278,9 +349,14 @@ export async function apply(ctx, input = {}) {
           enabled: enabled.filter(name => matches(group, name)),
           starterTools: group.initialTools,
         }))
-        if (args.action === 'status') return bounded({ revision: current.revision, groups: status(current.enabled) })
+        if (args.action === 'status') {
+          return bounded({ revision: current.revision, groups: status(current.enabled) }, config.maxResultBytes)
+        }
         if (args.action === 'search') {
-          return bounded({ revision: current.revision, candidates: searchTools(definitions, config.groups, args.query ?? '', config.searchLimit) })
+          return bounded({
+            revision: current.revision,
+            candidates: searchTools(definitions, config.groups, args.query ?? '', config.searchLimit),
+          }, config.maxResultBytes)
         }
         if (!['enable', 'disable', 'reset'].includes(args.action)) throw new Error('Unsupported capability action')
         if (args.expected_revision !== undefined && args.expected_revision !== current.revision) {
@@ -317,26 +393,26 @@ export async function apply(ctx, input = {}) {
         const enabled = [...next].sort()
         const changed = JSON.stringify(enabled) !== JSON.stringify([...current.enabled].sort())
         const revision = current.revision + (changed ? 1 : 0)
-        const response = bounded({ revision, changed, effective: 'next-step', enabled })
+        const response = bounded({ revision, changed, effective: 'next-step', enabled }, config.maxResultBytes)
         exec.signal.throwIfAborted()
         if (closing) throw new Error('dsh-lazy-tools: plugin is unloading')
-        if (changed) commitState(owner.session, activeHash, enabled, revision)
+        if (changed) commitState(owner.session, hash, enabled, revision)
         return response
       },
       presentCall: args => ({ card: 'generic', title: 'Manage optional tools', kind: 'other', rawInput: args }),
     })
 
-    const syncCapabilitiesRegistration = async () => {
-      const shouldRegister = !closing && activeConfig.groups.length > 0
+    const syncCapabilitiesRegistration = async (snapshot) => {
+      const shouldRegister = !closing && snapshot.config.groups.length > 0
       if (shouldRegister && disposeCapabilities === null) {
         disposeCapabilities = ctx.tools.register(capabilitiesDefinition)
       } else if (!shouldRegister && disposeCapabilities !== null) {
         const prev = disposeCapabilities
         disposeCapabilities = null
-        await prev()
+        await trackDisposal(prev)
       }
     }
-    await syncCapabilitiesRegistration()
+    await syncCapabilitiesRegistration(activeSnapshot)
 
     if (!isStaticMode && !closing) {
       const snapshotGlobalDefinitions = () => {
@@ -346,6 +422,7 @@ export async function apply(ctx, input = {}) {
         if (!closing) {
           for (const def of snapshotGlobalDefinitions()) recordTool(def, false)
         }
+        const { config } = activeSnapshot
         const categories = categorizeTools([...catalogMap.values()])
         const lazySet = new Set(uiSelection.lazyTools)
         const allTools = categories.flatMap(c => c.tools)
@@ -361,7 +438,7 @@ export async function apply(ctx, input = {}) {
           maxEnabledTools: uiSelection.maxEnabledTools,
           searchLimit: uiSelection.searchLimit,
           inheritOnFork: uiSelection.inheritOnFork,
-          activeGroupsCount: activeConfig.groups.length,
+          activeGroupsCount: config.groups.length,
           categories,
           summary: {
             totalTools: allTools.length,
@@ -388,7 +465,9 @@ export async function apply(ctx, input = {}) {
             recordTool(seeded, false)
           }
           if (closing) throw new Error('dsh-lazy-tools: plugin is unloading')
-          await writeCatalogCache(catalogCacheFile, catalogMap).catch(() => {})
+          clearFlushTimer()
+          await flushCatalogToDisk().catch(() => {})
+          if (closing) throw new Error('dsh-lazy-tools: plugin is unloading')
           return buildUiPayload()
         },
         save(payload) {
@@ -402,13 +481,17 @@ export async function apply(ctx, input = {}) {
               ...(typeof payload?.searchLimit === 'number' ? { searchLimit: payload.searchLimit } : {}),
               ...(typeof payload?.inheritOnFork === 'boolean' ? { inheritOnFork: payload.inheritOnFork } : {}),
             }
-            const saved = await writeUiSelection(selectionFile, merged)
-            if (closing) throw new Error('dsh-lazy-tools: plugin unloaded during save')
+            const saved = await trackWrite(writeUiSelection(selectionFile, merged, writeOptions()))
+            if (closing || saved === null) throw new Error('dsh-lazy-tools: plugin unloaded during save')
             uiSelection = saved
-            activeConfig = compileUiSelection(uiSelection, catalogMap)
-            activeHash = fingerprint(activeConfig)
-            await syncCapabilitiesRegistration()
-            await mountActiveFilter()
+            const nextSnapshot = createConfigSnapshot(compileUiSelection(saved, catalogMap))
+            if (nextSnapshot.config.groups.length > 0) {
+              await syncCapabilitiesRegistration(nextSnapshot)
+              await mountActiveFilter(nextSnapshot)
+            } else {
+              await mountActiveFilter(nextSnapshot)
+              await syncCapabilitiesRegistration(nextSnapshot)
+            }
             return buildUiPayload()
           }
           const nextSave = saveChain.then(runSave, runSave)

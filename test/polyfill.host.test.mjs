@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile, rm, symlink, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rename, writeFile, rm, symlink, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -12,6 +12,7 @@ import { createScope } from '@deepseek-ai/dsh-scope'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { ToolActivationError, ToolsService, defineTool } from '@deepseek-ai/dsh-tools'
 import { apply as applyLazyTools } from '../src/index.mjs'
+import { TEST_IO } from '../src/discovery.mjs'
 import { installToolsRuntime, rootToolsOf } from '../src/polyfill.mjs'
 
 const keys = ['register', 'resolve', 'executable', 'activationFilter']
@@ -578,4 +579,669 @@ test('real Host: concurrent UI save, catalog flush timer and plugin unload clean
 
   await offProbe()
   assert.deepEqual(errors, [])
+})
+
+test('real Host: async resolve during real plugin unload succeeds when multiple runtime consumers coexist', async t => {
+  const { ctx, root, scopedParent, agent, errors } = await setupHost(t)
+  const before = snapshot(root)
+  const a = agent('multi-consumer-unload-a')
+  const b = agent('multi-consumer-unload-b')
+
+  const peerRuntime = installToolsRuntime(scopedParent)
+  const enteredA = later()
+  const enteredB = later()
+  const releaseResolve = later()
+  let pauseReadLocal = false
+  const offPeerFilter = scopedParent.tools.activationFilter({
+    matches: tool => tool.name === 'read_local',
+    async when({ agent: owner }) {
+      if (pauseReadLocal) {
+        if (owner === a) enteredA.done()
+        if (owner === b) enteredB.done()
+        await releaseResolve.promise
+      }
+      return true
+    },
+  })
+
+  const lazyModule = await import('../src/index.mjs')
+  const fiber = ctx.plugin(lazyModule, {
+    groups: [{ id: 'demo', description: 'Demo', prefixes: ['mcp__demo__'], initialTools: ['mcp__demo__inspect'] }],
+  })
+  await fiber.await()
+
+  const enabled = await executeTool(ctx, a, 'capabilities', { action: 'enable', groups: ['demo'] })
+  assert.equal(enabled.isError, false)
+  assert.deepEqual(enabled.value.enabled, ['mcp__demo__inspect'])
+
+  // Deterministically pause two in-flight admissions AFTER filtersFor() captured lazy-tools's filter,
+  // but BEFORE lazyFilter.when() runs on `mcp__demo__inspect`.
+  pauseReadLocal = true
+  const resA = ctx.tools.resolve(admission(a))
+  const resB = ctx.tools.resolve(admission(b))
+  await Promise.all([enteredA.promise, enteredB.promise])
+
+  // Unload lazy-tools completely while peerRuntime keeps polyfill refCount === 1 (state.retired === false).
+  await fiber.dispose()
+
+  releaseResolve.done()
+  const [setA, setB] = await Promise.all([resA, resB])
+
+  assert.equal(setA.view(a).has('read_local'), true)
+  assert.equal(setA.view(a).has('server_check'), true)
+  assert.equal(setB.view(b).has('read_local'), true)
+  assert.equal(setB.view(b).has('mcp__demo__deep'), false)
+  assert.equal((await executeTool(ctx, a, 'read_local', {}, setA)).value, 'executed:read_local')
+
+  setA.dispose()
+  setB.dispose()
+  pauseReadLocal = false
+
+  // Subsequent admissions observe full resident restoration after lazy-tools unloaded.
+  const setAfter = await ctx.tools.resolve(admission(b))
+  assert.equal(setAfter.view(b).has('mcp__demo__inspect'), true)
+  assert.equal(setAfter.view(b).has('mcp__demo__deep'), true)
+  setAfter.dispose()
+
+  offPeerFilter()
+  peerRuntime.dispose()
+  assert.deepEqual(snapshot(root), before)
+  assert.deepEqual(errors, [])
+})
+
+test('real Host: async resolve during single-consumer slow plugin teardown never dereferences null stateHandle', async t => {
+  let onBaseResolve = null
+  class BarrierToolsService extends ToolsService {
+    async resolve(context) {
+      const baseSet = await super.resolve(context)
+      if (onBaseResolve) await onBaseResolve(context)
+      return baseSet
+    }
+  }
+
+  const { ctx, dir, root, agent, errors } = await setupHost(t, { customToolsService: BarrierToolsService })
+  const before = snapshot(root)
+  const a = agent('single-consumer-slow-teardown-a')
+
+  const bridgeDisposeEntered = later()
+  const releaseBridgeDispose = later()
+  let pauseBridgeDispose = false
+  await ctx.plugin({
+    name: 'fixture-slow-bridge-connection',
+    apply(c) {
+      c.provide('connection')
+      c.connection = {
+        fetch: {
+          register() {
+            return async () => {
+              if (pauseBridgeDispose) {
+                bridgeDisposeEntered.done()
+                await releaseBridgeDispose.promise
+              }
+            }
+          },
+        },
+      }
+    },
+  }).await()
+
+  await writeFile(join(dir, 'dsh-lazy-tools.json'), JSON.stringify({
+    version: 1,
+    lazyTools: ['mcp__demo__inspect'],
+    starterTools: ['mcp__demo__inspect'],
+  }))
+
+  const lazyModule = await import('../src/index.mjs')
+  const fiber = ctx.plugin(lazyModule, { dshHome: dir })
+  await fiber.await()
+  await executeTool(ctx, a, 'capabilities', { action: 'enable', groups: ['mcp-demo'] })
+
+  const baseResolveEntered = later()
+  const releaseBaseResolve = later()
+  onBaseResolve = async () => {
+    baseResolveEntered.done()
+    await releaseBaseResolve.promise
+  }
+
+  const pendingResolve = ctx.tools.resolve(admission(a))
+  await baseResolveEntered.promise
+
+  // Enter teardownPlugin() and pause inside releaseBridge() BEFORE runtime.dispose() retires hooks.
+  pauseBridgeDispose = true
+  const pendingDispose = fiber.dispose()
+  await bridgeDisposeEntered.promise
+
+  // Resume resolve() while teardown is mid-flight; lazyFilter.when() must read retained stateHandle cleanly.
+  onBaseResolve = null
+  releaseBaseResolve.done()
+  const setA = await pendingResolve
+  assert.equal(setA.view(a).has('read_local'), true)
+
+  releaseBridgeDispose.done()
+  await pendingDispose
+  assert.equal(setA.view(a).size, 0)
+  setA.dispose()
+
+  assert.deepEqual(snapshot(root), before)
+  assert.deepEqual(errors, [])
+})
+
+test('real Host: UI save swaps activationFilter gaplessly and binds each filter to an immutable config/hash snapshot', async t => {
+  // Part A: Native activationFilter host with async prevDispose barrier + direct filter closure inspection
+  {
+    const installed = []
+    let pausePrevDispose = false
+    const prevDisposeEntered = later()
+    const releasePrevDispose = later()
+
+    class InspectableFilterToolsService extends ToolsService {
+      activationFilter(filter) {
+        const record = { filter, active: true }
+        installed.push(record)
+        return async () => {
+          record.active = false
+          if (pausePrevDispose) {
+            pausePrevDispose = false
+            prevDisposeEntered.done()
+            await releasePrevDispose.promise
+          }
+        }
+      }
+    }
+
+    const { ctx, dir, root, agent, errors } = await setupHost(t, { customToolsService: InspectableFilterToolsService })
+    const before = snapshot(root)
+    const a = agent('snapshot-inspect-a')
+    const routes = new Map()
+    await ctx.plugin({
+      name: 'fixture-connection-inspect',
+      apply(c) {
+        c.provide('connection')
+        c.connection = {
+          fetch: {
+            register(route) {
+              routes.set(route.path, route)
+              return () => { routes.delete(route.path) }
+            },
+          },
+        }
+      },
+    }).await()
+
+    await writeFile(join(dir, 'dsh-lazy-tools.json'), JSON.stringify({
+      version: 1,
+      lazyTools: ['mcp__demo__inspect', 'mcp__demo__deep'],
+      starterTools: ['mcp__demo__inspect'],
+      maxEnabledTools: 40,
+    }))
+
+    const lazyModule = await import('../src/index.mjs')
+    const fiber = ctx.plugin(lazyModule, { dshHome: dir })
+    await fiber.await()
+    assert.equal(installed.length, 1)
+    const filter1 = installed[0].filter
+
+    await executeTool(ctx, a, 'capabilities', { action: 'enable', groups: ['mcp-demo'] })
+    assert.equal(filter1.matches({ name: 'mcp__demo__inspect' }), true)
+    assert.equal(filter1.matches({ name: 'server_check' }), false)
+    assert.equal(filter1.when({ agent: a }, { name: 'mcp__demo__inspect' }), true)
+
+    pausePrevDispose = true
+    const savePromise = routes.get('/api/dsh-lazy-tools/save').fetch(
+      new Request('https://dsh.invalid/api/dsh-lazy-tools/save', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ lazyTools: ['server_check'], maxEnabledTools: 12 }),
+      }),
+    )
+
+    // At the exact moment prevDispose() runs, filter2 must ALREADY be installed and active.
+    await prevDisposeEntered.promise
+    assert.equal(installed.length, 2)
+    assert.equal(installed.filter(entry => entry.active).length, 1)
+    assert.equal(installed[1].active, true)
+
+    releasePrevDispose.done()
+    const saveRes = await savePromise
+    assert.equal(saveRes.status, 200)
+
+    const filter2 = installed[1].filter
+    // filter1 retains its frozen (config1, hash1) snapshot; filter2 uses independent (config2, hash2).
+    assert.equal(filter1.matches({ name: 'mcp__demo__inspect' }), true)
+    assert.equal(filter1.matches({ name: 'server_check' }), false)
+    assert.equal(filter1.when({ agent: a }, { name: 'mcp__demo__inspect' }), true)
+
+    assert.equal(filter2.matches({ name: 'mcp__demo__inspect' }), false)
+    assert.equal(filter2.matches({ name: 'server_check' }), true)
+    assert.equal(filter2.when({ agent: a }, { name: 'server_check' }), false)
+
+    await fiber.dispose()
+    assert.deepEqual(snapshot(root), before)
+    assert.deepEqual(errors, [])
+  }
+
+  // Part B: Official polyfill Host deterministic microtask-by-microtask executable() + concurrent resolve() across save()
+  {
+    const { ctx, dir, root, scopedParent, agent, errors } = await setupHost(t)
+    const before = snapshot(root)
+    const a = agent('polyfill-save-race-a')
+    const b = agent('polyfill-save-race-b')
+
+    const routes = new Map()
+    await ctx.plugin({
+      name: 'fixture-connection-polyfill-save',
+      apply(c) {
+        c.provide('connection')
+        c.connection = {
+          fetch: {
+            register(route) {
+              routes.set(route.path, route)
+              return () => { routes.delete(route.path) }
+            },
+          },
+        }
+      },
+    }).await()
+
+    await writeFile(join(dir, 'dsh-lazy-tools.json'), JSON.stringify({
+      version: 1,
+      lazyTools: ['mcp__demo__inspect', 'mcp__demo__deep'],
+      starterTools: ['mcp__demo__inspect'],
+    }))
+
+    const saveWriteEntered = later()
+    const releaseSaveWrite = later()
+    const selectionRenamed = later()
+    let interceptSelectionWrite = false
+    let interceptSelectionRename = false
+    const fsOps = {
+      mkdir,
+      rm,
+      async writeFile(filePath, content, encoding) {
+        await writeFile(filePath, content, encoding)
+        if (interceptSelectionWrite && String(filePath).includes('dsh-lazy-tools.json')) {
+          interceptSelectionWrite = false
+          saveWriteEntered.done()
+          await releaseSaveWrite.promise
+        }
+      },
+      async rename(from, to) {
+        const out = await rename(from, to)
+        if (interceptSelectionRename && String(to).includes('dsh-lazy-tools.json')) {
+          interceptSelectionRename = false
+          selectionRenamed.done()
+        }
+        return out
+      },
+    }
+
+    const lazyModule = await import('../src/index.mjs')
+    const fiber = ctx.plugin(lazyModule, { dshHome: dir, [TEST_IO]: { fsOps } })
+    await fiber.await()
+
+    const inFlightEntered = later()
+    const releaseInFlight = later()
+    let pauseInFlightA = false
+    const offBarrierFilter = scopedParent.tools.activationFilter({
+      matches: tool => tool.name === 'read_local',
+      async when({ agent: owner }) {
+        if (pauseInFlightA && owner === a) {
+          pauseInFlightA = false
+          inFlightEntered.done()
+          await releaseInFlight.promise
+        }
+        return true
+      },
+    })
+
+    await executeTool(ctx, a, 'capabilities', { action: 'enable', groups: ['mcp-demo'] })
+    assert.equal(scopedParent.tools.executable('mcp__demo__inspect', b), undefined)
+
+    // Start an in-flight resolve(a) that captures filter1 BEFORE UI save() runs.
+    pauseInFlightA = true
+    const inFlightResolveA = ctx.tools.resolve(admission(a))
+    await inFlightEntered.promise
+
+    interceptSelectionWrite = true
+    interceptSelectionRename = true
+    let saveFinished = false
+    const savePromise = routes.get('/api/dsh-lazy-tools/save').fetch(
+      new Request('https://dsh.invalid/api/dsh-lazy-tools/save', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          lazyTools: ['mcp__demo__inspect', 'mcp__demo__deep', 'server_check'],
+          maxEnabledTools: 15,
+        }),
+      }),
+    ).finally(() => { saveFinished = true })
+    await saveWriteEntered.promise
+
+    const midSaveResolves = [ctx.tools.resolve(admission(b))]
+    assert.equal(scopedParent.tools.executable('mcp__demo__inspect', b), undefined)
+
+    // Release writeFile, wait for fs.rename() I/O completion, then probe executable() on EVERY
+    // microtask tick across syncCapabilitiesRegistration() + mountActiveFilter().
+    releaseSaveWrite.done()
+    await selectionRenamed.promise
+
+    let probes = 0
+    let gapDetected = null
+    const microtaskProbe = (async () => {
+      while (!saveFinished && probes < 256) {
+        probes += 1
+        if (scopedParent.tools.executable('mcp__demo__inspect', b) !== undefined) {
+          gapDetected = `mcp__demo__inspect leaked at microtask ${probes}`
+          break
+        }
+        if (scopedParent.tools.executable('mcp__demo__deep', b) !== undefined) {
+          gapDetected = `mcp__demo__deep leaked at microtask ${probes}`
+          break
+        }
+        await Promise.resolve()
+      }
+    })()
+
+    for (let step = 0; step < 6; step += 1) {
+      midSaveResolves.push(ctx.tools.resolve(admission(b)))
+      await Promise.resolve()
+    }
+
+    const saveRes = await savePromise
+    await microtaskProbe
+    assert.equal(saveRes.status, 200)
+    assert.ok(probes > 0 && probes < 256)
+    assert.equal(gapDetected, null)
+
+    const midSets = await Promise.all(midSaveResolves)
+    for (const set of midSets) {
+      const names = [...set.view(b).keys()]
+      assert.equal(names.includes('mcp__demo__inspect'), false)
+      assert.equal(names.includes('mcp__demo__deep'), false)
+      set.dispose()
+    }
+
+    // Release the pre-save in-flight resolve(a): must finish cleanly without torn state or errors.
+    releaseInFlight.done()
+    const setInFlightA = await inFlightResolveA
+    assert.equal(setInFlightA.view(a).has('read_local'), true)
+    assert.equal((await executeTool(ctx, a, 'read_local', {}, setInFlightA)).value, 'executed:read_local')
+    // Filter replacement invalidates filter-matched entries from pre-save ToolSet views.
+    assert.equal(setInFlightA.view(a).has('mcp__demo__inspect'), false)
+    setInFlightA.dispose()
+
+    // Fresh admission uses snapshot2 (`server_check` is now dormant too).
+    const postSaveSetB = await ctx.tools.resolve(admission(b))
+    assert.equal(postSaveSetB.view(b).has('server_check'), false)
+    assert.equal(postSaveSetB.view(b).has('mcp__demo__inspect'), false)
+    postSaveSetB.dispose()
+
+    offBarrierFilter()
+    await fiber.dispose()
+    assert.deepEqual(snapshot(root), before)
+    assert.deepEqual(errors, [])
+  }
+})
+
+test('real Host: already-started catalog cache and UI selection writes are tracked and cannot overwrite a restarted plugin instance', async t => {
+  const { ctx, dir, root, scopedParent, errors } = await setupHost(t)
+  const before = snapshot(root)
+  const routes = new Map()
+  await ctx.plugin({
+    name: 'fixture-connection-write-tracking',
+    apply(c) {
+      c.provide('connection')
+      c.connection = {
+        fetch: {
+          register(route) {
+            routes.set(route.path, route)
+            return () => {
+              if (routes.get(route.path) === route) routes.delete(route.path)
+            }
+          },
+        },
+      }
+    },
+  }).await()
+
+  const lazyModule = await import('../src/index.mjs')
+  const freshPlugin = () => ({
+    name: lazyModule.name,
+    inject: lazyModule.inject,
+    apply: lazyModule.apply,
+  })
+
+  // Stage A: Both timer-fired writeCatalogCache AND save()-triggered writeUiSelection have ALREADY started
+  // and written their `.tmp` files when Instance 1 unloads and Instance 2 starts.
+  {
+    const catalogWriteStarted = later()
+    const releaseCatalogWrite = later()
+    const selectionWriteStarted = later()
+    const releaseSelectionWrite = later()
+    t.after(() => {
+      releaseCatalogWrite.done()
+      releaseSelectionWrite.done()
+    })
+    const renamedByInstance1 = []
+    let interceptWrites = false
+
+    const fsOps1 = {
+      mkdir,
+      rm,
+      async writeFile(filePath, content, encoding) {
+        await writeFile(filePath, content, encoding)
+        if (!interceptWrites) return
+        const target = String(filePath)
+        if (target.includes('dsh-lazy-tools-catalog.json')) {
+          catalogWriteStarted.done()
+          await releaseCatalogWrite.promise
+        } else if (target.includes('dsh-lazy-tools.json')) {
+          selectionWriteStarted.done()
+          await releaseSelectionWrite.promise
+        }
+      },
+      async rename(from, to) {
+        if (interceptWrites) renamedByInstance1.push(String(to))
+        return rename(from, to)
+      },
+    }
+
+    const fiber1 = ctx.plugin(freshPlugin(), {
+      dshHome: dir,
+      [TEST_IO]: { flushDelayMs: 5, fsOps: fsOps1 },
+    })
+    await fiber1.await()
+    interceptWrites = true
+
+    // 1. Trigger live tool registration and deterministically wait until the timer HAS FIRED and writeCatalogCache is inside writeFile.
+    const offStaleTool = scopedParent.tools.register(definition('stale_tool_instance_1'))
+    await catalogWriteStarted.promise
+
+    // 2. Trigger UI save and deterministically wait until writeUiSelection is inside writeFile.
+    const staleSavePromise = routes.get('/api/dsh-lazy-tools/save').fetch(
+      new Request('https://dsh.invalid/api/dsh-lazy-tools/save', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ lazyTools: ['stale_lazy_from_instance_1'] }),
+      }),
+    )
+    await selectionWriteStarted.promise
+
+    const tmpDuringWrite = (await readdir(dir)).filter(name => name.endsWith('.tmp'))
+    assert.ok(tmpDuringWrite.length >= 2)
+
+    // 3. Unload Instance 1: dispose() must stay pending while the already-started writes are still in flight.
+    let dispose1Settled = false
+    const dispose1Promise = fiber1.dispose().then(() => { dispose1Settled = true })
+    for (let i = 0; i < 10; i += 1) await Promise.resolve()
+    assert.equal(dispose1Settled, false)
+
+    // 4. Start Instance 2 even before Instance 1's stalled writeFile operations return, and persist fresh files.
+    const fiber2 = ctx.plugin(freshPlugin(), { dshHome: dir })
+    await fiber2.await()
+    const offFreshTool = scopedParent.tools.register(definition('fresh_tool_instance_2'))
+
+    const refresh2Res = await routes.get('/api/dsh-lazy-tools/refresh').fetch(
+      new Request('https://dsh.invalid/api/dsh-lazy-tools/refresh', { method: 'POST' }),
+    )
+    assert.equal(refresh2Res.status, 200)
+
+    const save2Res = await routes.get('/api/dsh-lazy-tools/save').fetch(
+      new Request('https://dsh.invalid/api/dsh-lazy-tools/save', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ lazyTools: ['fresh_lazy_from_instance_2'] }),
+      }),
+    )
+    assert.equal(save2Res.status, 200)
+
+    // 5. Release Instance 1's stalled writes: Instance 1 must abort rename, unlink `.tmp`, and preserve Instance 2's files.
+    releaseCatalogWrite.done()
+    releaseSelectionWrite.done()
+    const [staleSaveRes] = await Promise.all([staleSavePromise, dispose1Promise])
+    assert.equal(dispose1Settled, true)
+    assert.equal(staleSaveRes.status, 400)
+    assert.deepEqual(renamedByInstance1, [])
+
+    const savedSelection = JSON.parse(await readFile(join(dir, 'dsh-lazy-tools.json'), 'utf8'))
+    assert.deepEqual(savedSelection.lazyTools, ['fresh_lazy_from_instance_2'])
+
+    const savedCatalog = JSON.parse(await readFile(join(dir, 'dsh-lazy-tools-catalog.json'), 'utf8'))
+    assert.equal(savedCatalog.tools.some(item => item.name === 'fresh_tool_instance_2'), true)
+    assert.deepEqual((await readdir(dir)).filter(name => name.endsWith('.tmp')), [])
+
+    await offFreshTool()
+    await offStaleTool()
+    await fiber2.dispose()
+  }
+
+  // Stage B: Writes have ALREADY entered fsOps.rename() right before Instance 1b unloads.
+  // Verify both dispose() tracking of in-flight rename() AND serialized commit protection if Instance 2b overlaps.
+  {
+    const catalogRenameEntered = later()
+    const releaseCatalogRename = later()
+    const selectionRenameEntered = later()
+    const releaseSelectionRename = later()
+    t.after(() => {
+      releaseCatalogRename.done()
+      releaseSelectionRename.done()
+    })
+    let interceptRenames = false
+
+    const fsOps1b = {
+      mkdir,
+      writeFile,
+      rm,
+      async rename(from, to) {
+        if (interceptRenames) {
+          const target = String(to)
+          if (target.includes('dsh-lazy-tools-catalog.json')) {
+            catalogRenameEntered.done()
+            await releaseCatalogRename.promise
+          } else if (target.includes('dsh-lazy-tools.json')) {
+            selectionRenameEntered.done()
+            await releaseSelectionRename.promise
+          }
+        }
+        return rename(from, to)
+      },
+    }
+
+    const fiber1b = ctx.plugin(freshPlugin(), { dshHome: dir, [TEST_IO]: { fsOps: fsOps1b } })
+    await fiber1b.await()
+    interceptRenames = true
+
+    const refresh1b = routes.get('/api/dsh-lazy-tools/refresh').fetch(
+      new Request('https://dsh.invalid/api/dsh-lazy-tools/refresh', { method: 'POST' }),
+    )
+    const save1b = routes.get('/api/dsh-lazy-tools/save').fetch(
+      new Request('https://dsh.invalid/api/dsh-lazy-tools/save', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ lazyTools: ['old_rename_stage_selection'] }),
+      }),
+    )
+    await Promise.all([catalogRenameEntered.promise, selectionRenameEntered.promise])
+
+    let dispose1bSettled = false
+    const dispose1bPromise = fiber1b.dispose().then(() => { dispose1bSettled = true })
+    for (let i = 0; i < 10; i += 1) await Promise.resolve()
+    assert.equal(dispose1bSettled, false)
+
+    // Overlap Instance 2b writes while Instance 1b is still paused inside rename().
+    const fiber2b = ctx.plugin(freshPlugin(), { dshHome: dir })
+    await fiber2b.await()
+    const offFinalTool = scopedParent.tools.register(definition('final_tool_instance_2b'))
+
+    const save2b = routes.get('/api/dsh-lazy-tools/save').fetch(
+      new Request('https://dsh.invalid/api/dsh-lazy-tools/save', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ lazyTools: ['final_selection_instance_2b'] }),
+      }),
+    )
+    const refresh2b = routes.get('/api/dsh-lazy-tools/refresh').fetch(
+      new Request('https://dsh.invalid/api/dsh-lazy-tools/refresh', { method: 'POST' }),
+    )
+
+    releaseCatalogRename.done()
+    releaseSelectionRename.done()
+    const [, , resSave2b, resRefresh2b] = await Promise.all([
+      refresh1b,
+      save1b,
+      save2b,
+      refresh2b,
+      dispose1bPromise,
+    ])
+    assert.equal(dispose1bSettled, true)
+    assert.equal(resSave2b.status, 200)
+    assert.equal(resRefresh2b.status, 200)
+
+    const finalSelection = JSON.parse(await readFile(join(dir, 'dsh-lazy-tools.json'), 'utf8'))
+    assert.deepEqual(finalSelection.lazyTools, ['final_selection_instance_2b'])
+
+    const finalCatalog = JSON.parse(await readFile(join(dir, 'dsh-lazy-tools-catalog.json'), 'utf8'))
+    assert.equal(finalCatalog.tools.some(item => item.name === 'final_tool_instance_2b'), true)
+    assert.deepEqual((await readdir(dir)).filter(name => name.endsWith('.tmp')), [])
+
+    await offFinalTool()
+    await fiber2b.dispose()
+  }
+
+  assert.deepEqual(snapshot(root), before)
+  assert.deepEqual(errors, [])
+})
+
+test('package.json and READMEs declare verified DSH, Cordis and Node compatibility ranges', async () => {
+  const rootDir = resolve(import.meta.dirname, '..')
+  const pkg = JSON.parse(await readFile(join(rootDir, 'package.json'), 'utf8'))
+  const readmeEn = await readFile(join(rootDir, 'README.md'), 'utf8')
+  const readmeZh = await readFile(join(rootDir, 'README.zh-CN.md'), 'utf8')
+  const dshToolsPkg = JSON.parse(
+    await readFile(join(rootDir, 'node_modules/@deepseek-ai/dsh-tools/package.json'), 'utf8'),
+  )
+  const cordisPkg = JSON.parse(
+    await readFile(join(rootDir, 'node_modules/@deepseek-ai/cordis/package.json'), 'utf8'),
+  )
+
+  assert.equal(pkg.engines.node, '>=24.9.0')
+  assert.equal(pkg.engines.dsh, '>=0.2.2-rc.5 <0.2.3-0')
+  assert.equal(pkg.peerDependencies['@deepseek-ai/cordis'], '~4.1.0')
+  for (const peer of [
+    '@deepseek-ai/dsh-scope',
+    '@deepseek-ai/dsh-tools',
+    '@deepseek-ai/dsh-session',
+    '@deepseek-ai/dsh-session-projection',
+    '@deepseek-ai/dsh-system-prompt',
+  ]) {
+    assert.equal(pkg.peerDependencies[peer], '>=0.2.2-rc.5 <0.2.3-0')
+  }
+
+  assert.match(dshToolsPkg.version, /^0\.2\.2(?:-rc\.(?:[5-9]|\d{2,}))?(?:\+.*)?$/)
+  assert.match(cordisPkg.version, /^4\.1\.\d+/)
+
+  assert.equal(readmeEn.includes('>=0.2.2-rc.5 <0.2.3-0'), true)
+  assert.equal(readmeZh.includes('>=0.2.2-rc.5 <0.2.3-0'), true)
+  assert.equal(readmeEn.includes('0.2.0-rc.1'), false)
+  assert.equal(readmeZh.includes('0.2.0-rc.1'), false)
 })

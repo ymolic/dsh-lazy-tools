@@ -9,7 +9,7 @@
 **零侵入免改源码**的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 会话级工具按需暴露插件，自带**插件详情页可视化工具勾选面板**。保留大型 MCP 服务与运维插件的安装状态，不再把数百个工具 schema 塞进每一次模型请求。
 
 > [!NOTE]
-> **官方原版 DSH（`>=0.2.0-rc.1`）直接安装即用**——无需修改任何 DSH 核心源码，无需打补丁或本地重编译。当宿主尚未内置原生 `ToolsService.activationFilter()` 时，插件会自动通过引用计数在根 `ToolsService` 实例上挂载等价运行时过滤器，并在停用或卸载插件时完整还原。
+> **官方原版 DSH（`>=0.2.2-rc.5 <0.2.3-0`）直接安装即用**——无需修改任何 DSH 核心源码，无需打补丁或本地重编译（基于官方 DSH `0.2.2-rc.5`、`@deepseek-ai/cordis` `~4.1.0` 与 Node.js `>=24.9.0` 验证）。当宿主尚未内置原生 `ToolsService.activationFilter()` 时，插件会自动通过引用计数在根 `ToolsService` 实例上挂载等价运行时过滤器，并在停用或卸载插件时完整还原。
 >
 > **包名说明**：官方发布包名为作用域包 **`@ymolic/dsh-lazy-tools`**（公共 npm 源上的无作用域同名裸包 `dsh-lazy-tools` 为第三方无关项目，请认准 `@ymolic/dsh-lazy-tools`）。
 

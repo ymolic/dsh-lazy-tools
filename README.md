@@ -9,7 +9,7 @@ English | [简体中文](README.zh-CN.md)
 Zero-patch, session-scoped on-demand exposure of installed [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) tools—with a built-in **Plugin Detail Page visual tool picker**. Keep large MCP servers and operational plugins installed without sending hundreds of tool schemas on every model request.
 
 > [!NOTE]
-> **Works out of the box on official DeepSeek Harness (`>=0.2.0-rc.1`)** — no core source modifications or custom builds required. On hosts that do not yet provide a native `ToolsService.activationFilter()`, `@ymolic/dsh-lazy-tools` automatically attaches a ref-counted runtime filter on `ToolsService` and cleanly restores it when disabled or uninstalled.
+> **Works out of the box on official DeepSeek Harness (`>=0.2.2-rc.5 <0.2.3-0`)** — no core source modifications or custom builds required (verified on official DSH `0.2.2-rc.5`, `@deepseek-ai/cordis` `~4.1.0`, and Node.js `>=24.9.0`). On hosts that do not yet provide a native `ToolsService.activationFilter()`, `@ymolic/dsh-lazy-tools` automatically attaches a ref-counted runtime filter on `ToolsService` and cleanly restores it when disabled or uninstalled.
 >
 > **Package name note**: Always install the scoped package **`@ymolic/dsh-lazy-tools`** (the unscoped `dsh-lazy-tools` package on npm is an unrelated third-party project).
 

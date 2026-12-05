@@ -2,7 +2,7 @@
  * Tool inventory discovery, UI selection persistence, and automatic compilation
  * of user-checked tools into deterministic capability groups.
  */
-import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
@@ -213,13 +213,51 @@ export function compileUiSelection(rawSelection, catalogMap) {
   })
 }
 
+export const TEST_IO = Symbol('dsh-lazy-tools.testIo')
+
+const defaultFsOps = { mkdir, writeFile, rename, rm }
+const fileCommitChains = new Map()
+
 let atomicWriteSeq = 0
 
-async function atomicWriteJson(filePath, data) {
-  await mkdir(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.${++atomicWriteSeq}.tmp`
-  await writeFile(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8')
-  await rename(tmp, filePath)
+async function runSerializedCommit(key, fn) {
+  const prev = fileCommitChains.get(key) ?? Promise.resolve()
+  const next = prev.then(fn, fn)
+  const settled = next.then(() => {}, () => {})
+  fileCommitChains.set(key, settled)
+  try {
+    return await next
+  } finally {
+    if (fileCommitChains.get(key) === settled) {
+      fileCommitChains.delete(key)
+    }
+  }
+}
+
+async function atomicWriteJson(filePath, data, options = {}) {
+  const { shouldCommit, fsOps = defaultFsOps } = options
+  if (shouldCommit && !shouldCommit()) return false
+  const targetPath = resolve(filePath)
+  await fsOps.mkdir(dirname(targetPath), { recursive: true })
+  if (shouldCommit && !shouldCommit()) return false
+  const tmp = `${targetPath}.${process.pid}.${Date.now()}.${++atomicWriteSeq}.tmp`
+  let renamed = false
+  try {
+    await fsOps.writeFile(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8')
+    if (shouldCommit && !shouldCommit()) return false
+    return await runSerializedCommit(targetPath, async () => {
+      if (shouldCommit && !shouldCommit()) return false
+      await fsOps.rename(tmp, targetPath)
+      renamed = true
+      return true
+    })
+  } finally {
+    if (!renamed) {
+      try {
+        await (fsOps.rm ?? rm)(tmp, { force: true })
+      } catch {}
+    }
+  }
 }
 
 export async function readUiSelection(filePath) {
@@ -232,10 +270,10 @@ export async function readUiSelection(filePath) {
   }
 }
 
-export async function writeUiSelection(filePath, nextSelection) {
+export async function writeUiSelection(filePath, nextSelection, options) {
   const parsed = uiSelectionSchema.parse(nextSelection)
-  await atomicWriteJson(filePath, parsed)
-  return parsed
+  const committed = await atomicWriteJson(filePath, parsed, options)
+  return committed ? parsed : null
 }
 
 export async function readCatalogCache(filePath) {
@@ -248,7 +286,7 @@ export async function readCatalogCache(filePath) {
   }
 }
 
-export async function writeCatalogCache(filePath, toolsMap) {
+export async function writeCatalogCache(filePath, toolsMap, options) {
   const tools = [...toolsMap.values()]
     .filter(item => !RESERVED_TOOLS.has(item.name))
     .sort((a, b) => a.name.localeCompare(b.name))
@@ -258,7 +296,7 @@ export async function writeCatalogCache(filePath, toolsMap) {
       description: String(item.description ?? '').slice(0, 400),
       schemaChars: Math.max(0, Math.round(item.schemaChars || 120)),
     }))
-  await atomicWriteJson(filePath, { version: 1, tools })
+  return atomicWriteJson(filePath, { version: 1, tools }, options)
 }
 
 /** Read only the first zstd frames of recent sessions until `request/header` is found. */
