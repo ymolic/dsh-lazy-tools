@@ -1,6 +1,6 @@
 {
   "name": "@ymolic/dsh-lazy-tools",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Zero-patch, session-scoped on-demand tool exposure for DeepSeek Harness with visual tool picker",
   "author": {
     "name": "ymolic",

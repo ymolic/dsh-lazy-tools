@@ -213,9 +213,11 @@ export function compileUiSelection(rawSelection, catalogMap) {
   })
 }
 
+let atomicWriteSeq = 0
+
 async function atomicWriteJson(filePath, data) {
   await mkdir(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${++atomicWriteSeq}.tmp`
   await writeFile(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8')
   await rename(tmp, filePath)
 }

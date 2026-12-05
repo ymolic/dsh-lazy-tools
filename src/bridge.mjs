@@ -99,9 +99,10 @@ function readNodeJsonBody(req) {
 export function mountSettingsBridge(ctx, handlers) {
   let connectionFetchActive = false
   let disposeFallbackWebRoutes = null
+  const injectFibers = []
 
   // 1. Official DSH `connection.fetch.register` path (supports Desktop, Web & Mobile FullCarrier)
-  ctx.inject(['connection'], cctx => {
+  injectFibers.push(ctx.inject(['connection'], cctx => {
     const connection = cctx.get('connection')
     const register = typeof connection?.fetch?.register === 'function'
       ? connection.fetch.register.bind(connection.fetch)
@@ -160,22 +161,20 @@ export function mountSettingsBridge(ctx, handlers) {
         }),
       ]
 
-      return () => {
+      let cleaned = false
+      return async () => {
+        if (cleaned) return
+        cleaned = true
         connectionFetchActive = false
-        for (const dispose of disposers) {
-          try {
-            const out = dispose?.()
-            if (out && typeof out.catch === 'function') out.catch(() => {})
-          } catch {}
-        }
+        await Promise.allSettled(disposers.map(async dispose => dispose?.()))
       }
     }, 'dsh-lazy-tools: connection fetch routes')
-  })
+  }))
 
   // 2. Fallback raw `webServer` path when `connection.fetch.register` is absent
-  ctx.inject(['webServer'], sctx => {
+  injectFibers.push(ctx.inject(['webServer'], sctx => {
     let connectionContext = sctx
-    ctx.inject(['connection.authentication'], actx => {
+    sctx.inject(['connection.authentication'], actx => {
       connectionContext = actx
       actx.effect(() => () => {
         if (connectionContext === actx) connectionContext = sctx
@@ -262,15 +261,22 @@ export function mountSettingsBridge(ctx, handlers) {
       const disposers = routes.map(route => webServer.register(route))
       let cleaned = false
       const cleanup = () => {
-        if (cleaned) return
+        if (cleaned) return undefined
         cleaned = true
-        for (const dispose of disposers) dispose()
+        return Promise.allSettled(disposers.map(async dispose => dispose?.()))
       }
       disposeFallbackWebRoutes = cleanup
       return () => {
         if (disposeFallbackWebRoutes === cleanup) disposeFallbackWebRoutes = null
-        cleanup()
+        return cleanup()
       }
     }, 'dsh-lazy-tools: fallback webServer bridge')
-  })
+  }))
+
+  let bridgeDisposed = false
+  return async () => {
+    if (bridgeDisposed) return
+    bridgeDisposed = true
+    await Promise.allSettled(injectFibers.splice(0).map(async fiber => fiber?.dispose?.()))
+  }
 }
